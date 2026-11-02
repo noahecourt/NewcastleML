@@ -9,11 +9,23 @@ import torch.nn as nn
 import pysera
 import SimpleITK as sitk
 
+def run_image_geometry_checks(image, mask):
+    if image.GetSize() != mask.GetSize(): # these need to be exact
+        raise ValueError(f"image and mask sizes do not match: {image.GetSize()} vs {mask.GetSize()}")
+    if not np.allclose(image.GetSpacing(), mask.GetSpacing(), rtol=1e-5, atol=1e-6):
+        raise ValueError(f"image and mask spacings do not match: {image.GetSpacing()} vs {mask.GetSpacing()}")
+    if not np.allclose(image.GetOrigin(), mask.GetOrigin(), rtol=1e-5, atol=1e-4):
+        raise ValueError(f"image and mask origins do not match: {image.GetOrigin()} vs {mask.GetOrigin()}")
+    if not np.allclose(image.GetDirection(), mask.GetDirection(), rtol=1e-5, atol=1e-6):
+        raise ValueError(f"image and mask directions do not match: {image.GetDirection()} vs {mask.GetDirection()}")
+
 class StaticRadiomics:
     def __init__(self, extractor):
         self.extractor = extractor
         self.features = None
     def extract(self, image, mask):
+        # geometry checks
+        run_image_geometry_checks(image, mask)
         self.features = self.extractor.execute(image, mask)
         self.features = {fname: float(value) for fname, value in self.features.items() if not fname.startswith("diagnostics_")}
         return self.features
@@ -75,7 +87,7 @@ class TimeSeriesRadiomics: # Note: the point of calling multi_pr is so that feat
         '''Input of catch22 would be 1 radiomic feature across all time phases e.g. [R@TP1, R@TP2, R@TP3, R@TP4, etc.]. Do it across all radiomic features. This should be similar to when doing E: create a table per patient, and iterate through the entire thing (but for E it creates m and b).
         Feature selection and filtering must be done within the training loop (since otherwise there would be 1000s of features in one patient's feature vector)
         Output of catch22 is a dict, similar to that of pyradiomics
-        Catch22 has been used for other thighs like fMRI before as well. Get these papers. '''
+        Catch22 has been used for other things like fMRI before as well. Get these papers.'''
         self.multi_pr = multi_pr
 
     def get_feature_vector(self):
@@ -135,6 +147,7 @@ class DeepStaticRadiomics:
         self.features = None
 
     def extract(self, image, mask, resultpath:str="./pysera_output", ep: bool=False):
+        run_image_geometry_checks(image, mask)
         image_array = sitk.GetArrayFromImage(image).astype(np.float32)
         mask_array = sitk.GetArrayFromImage(mask).astype(np.uint8)
         results = self.encoder.process_batch(image_input=image_array, mask_input=mask_array, output_path=resultpath, extraction_mode='deep_feature', deep_learning_model='resnet50', enable_parallelism=ep)
