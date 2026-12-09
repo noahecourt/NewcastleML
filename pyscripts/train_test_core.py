@@ -1,58 +1,185 @@
-from fns import build_feature_table, filter_test_data, filter_train_data, data_preprocess
+from fns import build_feature_table, filter_test_data, filter_train_data, data_preprocess, build_patient_cohort
 from featurevectors import StaticRadiomics, MultiphaseRadiomics, EngineeredTempRadiomics, TimeSeriesRadiomics
 from pathlib import Path
+import pandas as pd
 
 import numpy as np
 from sklearn.linear_model import LogisticRegression
 from sklearn.model_selection import StratifiedKFold
 from sklearn.metrics import roc_auc_score, accuracy_score
 import pysera
-
+from time import perf_counter
 
 def main():
-    #datapath = Path("../breast1/NACT_extracted")
-    datapath = Path("../MAMA_MIA_ISPY2/images")
-    clinpath = Path("../clinical_and_imaging_info.xlsx")
-    comb = "M"
+    # Build paths from this file rather than the current working directory, so
+    # the script can be launched from either the project root or ``pyscripts``.
+    project_root = Path(__file__).resolve().parent.parent
+    #datapath = project_root / "breast1" / "NACT_extracted"
+    datapath = project_root / "MAMA_MIA_ISPY2" / "images"
+    clinpath = project_root / "clinical_and_imaging_info.xlsx"
+    comb = "C_S_DM"
+    num_phases = 6
     static_phase = 0 # this is for the static phase 
     preprocess = True
+    dataset_name = 'ispy2'
+    comp = True # compressed 
+    num_workers = 1
+    random_state = 42
+    n_splits = 5
     #print(dataset["NACT_01"]["time_res"])
     # grid search of C for tuning
 
     c_vals = [0.001, 0.01, 0.1, 1]
     ks = [5, 10, 25, 50]
 
+    start = perf_counter()
+    cohort_checks = ["phase_nums", "acquisition_times", "pcr_values"]
+    if "C" in comb.split("_"):
+        cohort_checks.append("clinical_features")
+    eligible_folders, cohort_report = build_patient_cohort(datapath=clinpath, checks=cohort_checks, dataset_name=dataset_name, expected_num_phases=num_phases)
+    if not eligible_folders:
+        raise ValueError('there are no eligible folders')
+    print(f'number of eligible patients: {len(eligible_folders)}')
+    excluded = cohort_report.loc[~cohort_report['eligible']]
+    print(excluded['exclusion_reason'].value_counts())
 
-    x, y, feature_names, patient_ids = build_feature_table(dataset_name="ispy2", num_phases=6, static_phase=static_phase, datapath=datapath, clinpath=clinpath, comb=comb, preprocess=preprocess, comp=True, num_workers=2)
+    x, y, feature_names, patient_ids, num_of_patients, num_of_features = build_feature_table(dataset_name=dataset_name, num_phases=num_phases, static_phase=static_phase, datapath=datapath, clinpath=clinpath, comb=comb, preprocess=preprocess, comp=comp, num_workers=num_workers, selected_patients=eligible_folders)
+    expected_ids = [folder.removesuffix("_data") for folder in eligible_folders]
+    if patient_ids != expected_ids:
+        missing = sorted(set(expected_ids) - set(patient_ids))
+        raise ValueError(f"Patient IDs or order changed during extraction. Missing: {missing}")
 
-    skf = StratifiedKFold(n_splits=5, shuffle=True, random_state=42)
+    if not np.isfinite(x).all():
+        raise ValueError('nan or infinite features were produced')
+
+    print(f"number of patients: {num_of_patients}\nnumber of features: {num_of_features}\ncomb: {comb}\nnum_phases: {num_phases}\nstatic_phase: {static_phase}\npreprocess: {preprocess}\ndataset_name: {dataset_name}\ncomp: {comp}\nnum_workers: {num_workers}\nrandom_state: {random_state}\nn_splits: {n_splits}\nks: {ks}\nc_vals: {c_vals}\n")
+
+    skf = StratifiedKFold(n_splits=n_splits, shuffle=True, random_state=random_state)
     lst_accu_stratified = []
     aucs = []
 
-    for train_index, test_index in skf.split(x, y):
-        model = LogisticRegression(penalty='l1', random_state=42, solver='saga', max_iter=5000, class_weight='balanced') # max_iter is a ceiling.
+    def inner_cv_search(x_values, y_values, candidate_k: list, candidate_c: list, feature_names, inner_n_splits: int=4): # Helper for lg
+        inner_cv = StratifiedKFold(n_splits=inner_n_splits, shuffle=True, random_state=random_state)
+        best_k = None
+        best_c = None
+        best_mean_inner_auc = -np.inf # this is needed for obvious reasons
+
+        for cand_k_value in candidate_k:
+            for cand_c_value in candidate_c:
+                inner_aucs = []
+                candidate_is_valid = True
+
+                for inner_train_index, inner_test_index in inner_cv.split(x_values, y_values):
+                    inner_x_train_fold, inner_x_test_fold = x_values[inner_train_index], x_values[inner_test_index]
+                    inner_y_train_fold, inner_y_test_fold = y_values[inner_train_index], y_values[inner_test_index]
+                    try:
+                        inner_x_train_fold, feature_names_filtered, vf, retain, selector, scalerobject = filter_train_data(inner_x_train_fold, inner_y_train_fold, feature_names=feature_names, k=cand_k_value)
+                    except ValueError:
+                        candidate_is_valid = False
+                        break
+                    inner_x_test_fold = filter_test_data(inner_x_test_fold, vf_object=vf, retain_matrix=retain, selector_object=selector, scaler_object=scalerobject)
+
+                    inner_model = LogisticRegression(penalty='l1', C=cand_c_value, random_state=random_state, solver='saga', max_iter=5000, class_weight='balanced')
+                    inner_model.fit(inner_x_train_fold, inner_y_train_fold)
+                    inner_probability = inner_model.predict_proba(inner_x_test_fold)[:, 1]
+                    inner_fold_auc = (roc_auc_score(inner_y_test_fold, inner_probability))
+                    inner_aucs.append(inner_fold_auc)
+
+                if not candidate_is_valid:
+                    print(
+                        f"  Skipping k={cand_k_value}, "
+                        f"C={cand_c_value}: invalid in an inner fold"
+                    )
+                    continue
+                mean_inner_auc = np.mean(inner_aucs)
+
+                print(f"  k={cand_k_value}, "f"C={cand_c_value}, "f"mean inner AUC={mean_inner_auc:.3f}")
+                if mean_inner_auc > best_mean_inner_auc:
+                    best_mean_inner_auc = mean_inner_auc
+                    best_k = cand_k_value
+                    best_c = cand_c_value
+        if best_k is None:
+            raise ValueError("no valid k/C combination found")
+
+        return best_k, best_c, best_mean_inner_auc
+
+    outer_probabilities = []
+    outer_labels = [] # this is for the actual pcr label
+    outer_ids = []
+    outer_folds = []
+    chosen_hyperparameters = []
+    
+    for fold_number, (train_index, test_index) in enumerate(skf.split(x, y), start=1):
+        
         x_train_fold, x_test_fold = x[train_index], x[test_index]
         y_train_fold, y_test_fold = y[train_index], y[test_index]
 
-        x_train_fold, feature_names_filtered, vf, retain, selector, scalerobject = filter_train_data(x_train_fold, y_train_fold, feature_names=feature_names, k=25)
+        best_k, best_c, best_inner_auc = inner_cv_search(x_values=x_train_fold, y_values=y_train_fold, feature_names=feature_names, candidate_k=ks, candidate_c=c_vals, inner_n_splits=4)
+
+        print(
+            f"Chosen settings for outer fold {fold_number}: "
+            f"k={best_k}, C={best_c}, "
+            f"inner AUC={best_inner_auc:.3f}"
+        )
+
+        x_train_fold, feature_names_filtered, vf, retain, selector, scalerobject = filter_train_data(x_train_fold, y_train_fold, feature_names=feature_names, k=best_k)
         x_test_fold = filter_test_data(x_test_fold, vf_object=vf, retain_matrix=retain, selector_object=selector, scaler_object=scalerobject)
+        model = LogisticRegression(penalty='l1', C=best_c, random_state=random_state, solver='saga', max_iter=5000, class_weight='balanced') # max_iter is a ceiling.
 
         print("selected features: ", feature_names_filtered)
 
         model.fit(x_train_fold, y_train_fold)
         lst_accu_stratified.append(model.score(x_test_fold, y_test_fold))
 
-        y_probability = model.predict_proba(x_test_fold)[:, 1]
+        y_probability = model.predict_proba(x_test_fold)[:, 1] # probability of pcr. list
+        outer_probabilities.extend(y_probability)
+        outer_labels.extend(y_test_fold)
+        outer_ids.extend(patient_ids[index] for index in test_index)
+
+        outer_folds.extend([fold_number] * len(test_index))
+
         fold_auc = roc_auc_score(y_test_fold, y_probability)
         aucs.append(fold_auc)
         print("Classes:", model.classes_)
         print("True labels:", np.unique(y_test_fold, return_counts=True))
         print("Predicted labels:", np.unique(model.predict(x_test_fold), return_counts=True))
+        chosen_hyperparameters.append(
+            {
+                "fold": fold_number,
+                "k": best_k,
+                "C": best_c,
+                "inner_auc": best_inner_auc,
+            }
+        )
 
+    assert len(outer_probabilities) == len(y)
+    assert len(outer_labels) == len(y)
+    assert len(outer_ids) == len(y)
+    assert len(set(outer_ids)) == len(y)
+
+    predictions = pd.DataFrame({
+        "patient_id": outer_ids,
+        "fold": outer_folds,
+        "pcr": outer_labels,
+        "probability": outer_probabilities
+    })
+    outpath = Path(f"output/{dataset_name}_{comb}_oof.csv")
+    outpath.parent.mkdir(parents=True, exist_ok=True)
+    predictions.to_csv(outpath, index=False)
+
+    pooled_auc = roc_auc_score(outer_labels, outer_probabilities) # this gets the 
+
+    print("Pooled out-of-fold AUC:", pooled_auc)
+
+    elapsed_time = (perf_counter() - start)/60
+    print(f"elapsed time: {elapsed_time}")
     print("Fold accuracies:", lst_accu_stratified)
     print("Mean accuracy:", np.mean(lst_accu_stratified))
     print("Fold ROC-AUCs:", aucs)
     print("Mean ROC-AUC:", np.mean(aucs))
+    print("Chosen settings by outer fold:")
+    for result in chosen_hyperparameters:
+        print(result)
 
     # checking input
     print(x.shape)
