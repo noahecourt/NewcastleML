@@ -2,13 +2,18 @@ from fns import build_feature_table, filter_test_data, filter_train_data, data_p
 from featurevectors import StaticRadiomics, MultiphaseRadiomics, EngineeredTempRadiomics, TimeSeriesRadiomics
 from pathlib import Path
 import pandas as pd
-
+import json
+from datetime import datetime
 import numpy as np
 from sklearn.linear_model import LogisticRegression
 from sklearn.model_selection import StratifiedKFold
 from sklearn.metrics import roc_auc_score, accuracy_score
 import pysera
 from time import perf_counter
+
+def save_run_info(run_info, run_dir):
+    with open(run_dir / "run_info.json", "w") as file:
+        json.dump(run_info, file, indent=4)
 
 def main():
     # Build paths from this file rather than the current working directory, so
@@ -26,11 +31,41 @@ def main():
     num_workers = 1
     random_state = 42
     n_splits = 5
+
+    use_feature_cache = True
+    cache_dir_parent = Path(__file__).resolve().parent / "feature_cache"
+
+    save_cache = True
+
     #print(dataset["NACT_01"]["time_res"])
     # grid search of C for tuning
 
     c_vals = [0.001, 0.01, 0.1, 1]
     ks = [5, 10, 25, 50]
+
+    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+
+    run_dir = Path(__file__).resolve().parent / "output" / f"{dataset_name}_{comb}_{timestamp}"
+    run_dir.mkdir(parents=True, exist_ok=False)
+
+    run_info = {
+        "timestamp": timestamp,
+        "status": "running",
+        "dataset": dataset_name,
+        "combination": comb,
+        "num_phases": num_phases,
+        "static_phase": static_phase,
+        "preprocess": preprocess,
+        "random_state": random_state,
+        "outer_folds": n_splits,
+        "inner_folds": 4,
+        "c_vals": c_vals,
+        "ks": ks,
+        "fold_results": [],
+        "use feature cache": use_feature_cache
+    }
+
+    save_run_info(run_info, run_dir)
 
     start = perf_counter()
     cohort_checks = ["phase_nums", "acquisition_times", "pcr_values"]
@@ -43,8 +78,14 @@ def main():
     excluded = cohort_report.loc[~cohort_report['eligible']]
     print(excluded['exclusion_reason'].value_counts())
 
-    x, y, feature_names, patient_ids, num_of_patients, num_of_features = build_feature_table(dataset_name=dataset_name, num_phases=num_phases, static_phase=static_phase, datapath=datapath, clinpath=clinpath, comb=comb, preprocess=preprocess, comp=comp, num_workers=num_workers, selected_patients=eligible_folders)
+    x, y, feature_names, patient_ids, num_of_patients, num_of_features = build_feature_table(dataset_name=dataset_name, num_phases=num_phases, static_phase=static_phase, datapath=datapath, clinpath=clinpath, comb=comb, preprocess=preprocess, comp=comp, num_workers=num_workers, selected_patients=eligible_folders, use_feature_cache=use_feature_cache, cache_dir_parent=cache_dir_parent, save_cache=save_cache)
     expected_ids = [folder.removesuffix("_data") for folder in eligible_folders]
+
+    run_info["num_patients"] = num_of_patients
+    run_info["num_features"] = num_of_features
+
+    save_run_info(run_info, run_dir)
+
     if patient_ids != expected_ids:
         missing = sorted(set(expected_ids) - set(patient_ids))
         raise ValueError(f"Patient IDs or order changed during extraction. Missing: {missing}")
@@ -107,7 +148,7 @@ def main():
     outer_labels = [] # this is for the actual pcr label
     outer_ids = []
     outer_folds = []
-    chosen_hyperparameters = []
+
     
     for fold_number, (train_index, test_index) in enumerate(skf.split(x, y), start=1):
         
@@ -143,42 +184,54 @@ def main():
         print("Classes:", model.classes_)
         print("True labels:", np.unique(y_test_fold, return_counts=True))
         print("Predicted labels:", np.unique(model.predict(x_test_fold), return_counts=True))
-        chosen_hyperparameters.append(
-            {
-                "fold": fold_number,
-                "k": best_k,
-                "C": best_c,
-                "inner_auc": best_inner_auc,
-            }
-        )
+
+        fold_result = {
+            "fold": fold_number,
+            "k": int(best_k),
+            "C": float(best_c),
+            "inner_auc": float(best_inner_auc),
+            "outer_auc": float(fold_auc),
+            "accuracy": float(lst_accu_stratified[-1]),
+            "selected_features": feature_names_filtered.tolist()
+        }
+
+        run_info["fold_results"].append(fold_result)
+
+        save_run_info(run_info, run_dir)
+        predictions = pd.DataFrame({
+            "patient_id": outer_ids,
+            "fold": outer_folds,
+            "pcr": outer_labels,
+            "probability": outer_probabilities
+        })
+        predictions.to_csv(run_dir / "predictions.csv", index=False)
 
     assert len(outer_probabilities) == len(y)
     assert len(outer_labels) == len(y)
     assert len(outer_ids) == len(y)
     assert len(set(outer_ids)) == len(y)
-
-    predictions = pd.DataFrame({
-        "patient_id": outer_ids,
-        "fold": outer_folds,
-        "pcr": outer_labels,
-        "probability": outer_probabilities
-    })
-    outpath = Path(f"output/{dataset_name}_{comb}_oof.csv")
-    outpath.parent.mkdir(parents=True, exist_ok=True)
-    predictions.to_csv(outpath, index=False)
+    
 
     pooled_auc = roc_auc_score(outer_labels, outer_probabilities) # this gets the 
 
     print("Pooled out-of-fold AUC:", pooled_auc)
 
     elapsed_time = (perf_counter() - start)/60
+
+    run_info["pooled_auc"] = float(pooled_auc)
+    run_info["mean_auc"] = float(np.mean(aucs))
+    run_info["mean_accuracy"] = float(np.mean(lst_accu_stratified))
+    run_info["elapsed_minutes"] = float(elapsed_time)
+    run_info["status"] = "completed"
+
+    save_run_info(run_info, run_dir)
     print(f"elapsed time: {elapsed_time}")
     print("Fold accuracies:", lst_accu_stratified)
     print("Mean accuracy:", np.mean(lst_accu_stratified))
     print("Fold ROC-AUCs:", aucs)
     print("Mean ROC-AUC:", np.mean(aucs))
     print("Chosen settings by outer fold:")
-    for result in chosen_hyperparameters:
+    for result in run_info["fold_results"]:
         print(result)
 
     # checking input

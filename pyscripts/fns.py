@@ -13,6 +13,7 @@ from sklearn.metrics import roc_auc_score
 from sklearn.preprocessing import StandardScaler
 from concurrent.futures import ProcessPoolExecutor
 import pandas as pd
+from functools import partial
 import ast
 import gzip
 import shutil
@@ -181,16 +182,37 @@ def read_nifti(path: Path): #this is needed currently because I am using compres
                 # missing_ok=True just says to not raise error if the file is already gone
                 # happens in finally so it happens whether sitk.ReadImge() works not throws error
 
-def process_one_patient(job_params):
+def process_one_patient(job_params, use_feature_cache, cache_dir_parent, save_cache):
     patient, pcr, acquisition_times, comb_list, num_phases, preprocess, s_phase, comp, clinical_information = job_params
+
+    patient_id = get_patient_id(patient)
+    patient_cache_dir = cache_dir_parent / patient_id
+    patient_vector = []
+    total_feature_names = []
+
+    if "S" in comb_list and "M" in comb_list:
+        comb_list.remove("S")
+
+    #cache_ok = use_feature_cache and cache_dir_parent.exists() and patient_id in cache_dir_parent.glob('*')
+
+    if use_feature_cache:
+        cache_ok = all((patient_cache_dir / f"{comb_item}.npz").is_file() for comb_item in comb_list)
+        if cache_ok:
+            for comb_item in comb_list:
+                with np.load(patient_cache_dir / f"{comb_item}.npz") as file:
+                    patient_vector.extend(file["values"])
+                    total_feature_names.extend(file["names"].tolist())
+            return patient_id, patient_vector, pcr, total_feature_names 
+
     sitk.ProcessObject.SetGlobalDefaultNumberOfThreads(1) # setting sitk to use 1 CPU thread. good for parallel work, which I am attempting to do
-    extractor = featureextractor.RadiomicsFeatureExtractor()
+    extractor = featureextractor.RadiomicsFeatureExtractor(binWidth=0.075)
 
     feature_objects = []
     patient_id = get_patient_id(patient) # example output would be "NACT_01"
 
     phase_paths = sorted(patient.glob(f"{patient_id}_*.nii.gz"), key=lambda path: phase_number(path, comp)) # ensures that they are sorted based on phase
     mask = read_nifti(patient / 'mask.nii.gz')
+
     if len(phase_paths) != num_phases:
         return
     if preprocess:
@@ -199,73 +221,76 @@ def process_one_patient(job_params):
 
     #for phase_path in phase_paths:
     #    images[str(phase_number(phase_path, comp))] = read_nifti(phase_path)
+    multirad = None
+    for comb_item in comb_list:
 
-    if "C" in comb_list:
-        clinicalbaseline = ClinicalBaseline(clinical_information, extractor)
-        clinicalbaseline.extract(patient_id, mask)
-        feature_objects.append(clinicalbaseline)
+        if comb_item == "C":
+            clinicalbaseline = ClinicalBaseline(clinical_information, extractor)
+            clinicalbaseline.extract(patient_id, mask)
+            feature_objects.append(clinicalbaseline)
 
-    if any(block in comb_list for block in ("M", "E", "T")):
-        if "E" in comb_list and pd.isna(acquisition_times):
-            return
+        elif comb_item in ("M", "E", "T"):
+            if comb_item == "E" and pd.isna(acquisition_times):
+                return
 
-        statrad = StaticRadiomics(extractor)
-        multirad = MultiphaseRadiomics()
+            if multirad is None:
+                statrad = StaticRadiomics(extractor)
+                multirad = MultiphaseRadiomics()
 
-        for i, path in enumerate(phase_paths):
-            image = data_preprocess(read_nifti(path), mean, std) if preprocess else read_nifti(path)
-            multirad.extract_features(image, mask, i, statrad)
-            del image # saving space!
-        #shape: features = {0: { }, 1: { }, 2: { }, etc.}
+                for i, path in enumerate(phase_paths):
+                    image = data_preprocess(read_nifti(path), mean, std) if preprocess else read_nifti(path)
+                    multirad.extract_features(image, mask, i, statrad)
+                    del image # saving space!
+                #shape: features = {0: { }, 1: { }, 2: { }, etc.}
 
-        if "M" in comb_list:
-            feature_objects.append(multirad)
+            if comb_item == "M":
+                feature_objects.append(multirad)
 
-        if "E" in comb_list:
-            engineeredrad = EngineeredTempRadiomics(multirad)
-            engineeredrad.apply_time_res(ast.literal_eval(acquisition_times))
-            feature_objects.append(engineeredrad)
+            elif comb_item == "E":
+                engineeredrad = EngineeredTempRadiomics(multirad)
+                engineeredrad.apply_time_res(ast.literal_eval(acquisition_times))
+                feature_objects.append(engineeredrad)
 
-        if "T" in comb_list:
-            timeseriesrad = TimeSeriesRadiomics(multirad)
-            feature_objects.append(timeseriesrad)
+            elif comb_item == "T":
+                timeseriesrad = TimeSeriesRadiomics(multirad)
+                feature_objects.append(timeseriesrad)
 
-    if "DM" in comb_list: # same process as "M"
-        deepstat = DeepStaticRadiomics()
-        deepmultirad = MultiphaseRadiomics()
-        for i, path in enumerate(phase_paths):
-            image = data_preprocess(read_nifti(path), mean, std) if preprocess else read_nifti(path)
-            deepstat.apply_id_and_phase(patient_id, i)
-            deepmultirad.extract_features(image, mask, i, deepstat)
-            del image
-        feature_objects.append(deepmultirad)
+        elif comb_item == "DM": # same process as "M"
+            deepstat = DeepStaticRadiomics()
+            deepmultirad = MultiphaseRadiomics()
+            for i, path in enumerate(phase_paths):
+                image = data_preprocess(read_nifti(path), mean, std) if preprocess else read_nifti(path)
+                deepstat.apply_id_and_phase(patient_id, i)
+                deepmultirad.extract_features(image, mask, i, deepstat)
+                del image
+            feature_objects.append(deepmultirad)
 
-    if "P" in comb_list:
-        conventionaldyn = ConvDynamics()
-        time_res = ast.literal_eval(acquisition_times)
-        conventionaldyn.apply_time_res(time_res)
+        elif comb_item == "P":
+            conventionaldyn = ConvDynamics()
+            time_res = ast.literal_eval(acquisition_times)
+            conventionaldyn.apply_time_res(time_res)
 
-        for i, path in enumerate(phase_paths):
-            image = data_preprocess(read_nifti(path), mean, std) if preprocess else read_nifti(path)
-            conventionaldyn.extract_features(image, mask, i)
-            del image
-        feature_objects.append(conventionaldyn)
+            for i, path in enumerate(phase_paths):
+                image = data_preprocess(read_nifti(path), mean, std) if preprocess else read_nifti(path)
+                conventionaldyn.extract_features(image, mask, i)
+                del image
+            feature_objects.append(conventionaldyn)
 
-    if "S" in comb_list and "M" not in comb_list: #extracts the single phase radiomics
-        statrad = StaticRadiomics(extractor)
-        static_image = data_preprocess(read_nifti(phase_paths[s_phase]), mean, std) if preprocess else read_nifti(phase_paths[s_phase])
-        statrad.extract(static_image, mask) #patient["phase1"] as placeholder logic for grabbing the decided phase.
-        feature_objects.append(statrad)
-        del static_image
+        elif comb_item == "S": #extracts the single phase radiomics
+            statrad = StaticRadiomics(extractor)
+            static_image = data_preprocess(read_nifti(phase_paths[s_phase]), mean, std) if preprocess else read_nifti(phase_paths[s_phase])
+            statrad.extract(static_image, mask) #patient["phase1"] as placeholder logic for grabbing the decided phase.
+            feature_objects.append(statrad)
+            del static_image
 
-    if "DR" in comb_list:
-        deepstat = DeepStaticRadiomics()
-        static_image = data_preprocess(read_nifti(phase_paths[s_phase]), mean, std) if preprocess else read_nifti(phase_paths[s_phase])
-        resultpath = str(Path("pysera_output"))
-        deepstat.apply_id_and_phase(patient_id=patient_id, phase=s_phase)
-        deepstat.extract(static_image, mask, resultpath=resultpath)
-        feature_objects.append(deepstat)
-        del static_image
+        elif comb_item == "DR":
+            deepstat = DeepStaticRadiomics()
+            static_image = data_preprocess(read_nifti(phase_paths[s_phase]), mean, std) if preprocess else read_nifti(phase_paths[s_phase])
+            resultpath = str(Path("pysera_output"))
+            deepstat.apply_id_and_phase(patient_id=patient_id, phase=s_phase)
+            deepstat.extract(static_image, mask, resultpath=resultpath)
+            feature_objects.append(deepstat)
+            del static_image
 
     del mask
 
@@ -273,9 +298,12 @@ def process_one_patient(job_params):
     total_feature_names = []
     for feature_object in feature_objects:
         vector, names = feature_object.get_feature_vector()
+        if save_cache:
+            patient_cache_dir.mkdir(parents=True, exist_ok=True)
+            code = feature_object.give_code()
+            np.savez_compressed(patient_cache_dir / f"{code}.npz", values = np.array(vector), names = np.array(names, dtype=str))
         patient_vector.extend(vector)
         total_feature_names.extend(names)
-    
 
     return patient_id, patient_vector, pcr, total_feature_names
 
@@ -334,7 +362,7 @@ def build_patient_cohort(datapath: Path, checks: Tuple[str,...]=("phase_nums", "
     return valid_patient_ids, excluded_report # valid_patient_ids is a list of valid patient folder names. 
 
 
-def build_feature_table(dataset_name: str, num_phases: int, static_phase: int, datapath: Path, clinpath: Path, comb: str, preprocess: bool, comp: bool=False, num_workers: int=1, selected_patients: list[str]=None): # clinroot is the path to the sheet that contains all the clinical data, including pcr. dataset is the dataset name e.g. NACT for the NACT pilot
+def build_feature_table(dataset_name: str, num_phases: int, static_phase: int, datapath: Path, clinpath: Path, comb: str, preprocess: bool, comp: bool=False, num_workers: int=1, selected_patients: list[str]=None, use_feature_cache: bool=True, cache_dir_parent: Path=Path(__file__).resolve().parent / "feature_cache", save_cache: bool=False): # clinroot is the path to the sheet that contains all the clinical data, including pcr. dataset is the dataset name e.g. NACT for the NACT pilot
     comb_list = comb.split('_')
     data_root = Path(datapath).resolve()
     s_phase = static_phase
@@ -363,10 +391,16 @@ def build_feature_table(dataset_name: str, num_phases: int, static_phase: int, d
     if num_workers < 1:
         raise ValueError("num_workers must be at least 1")
     if num_workers == 1:
-        results = [process_one_patient(job_params) for job_params in jobs]
+        results = [process_one_patient(job_params, use_feature_cache, cache_dir_parent, save_cache) for job_params in jobs]
     else:
         with ProcessPoolExecutor(max_workers=num_workers) as pool:
-            results = list(pool.map(process_one_patient, jobs))
+            worker = partial(
+                process_one_patient,
+                use_feature_cache=use_feature_cache,
+                cache_dir_parent=cache_dir_parent,
+                save_cache=save_cache
+            )
+            results = list(pool.map(worker, jobs))
 
     for result in results:
         if result is None:

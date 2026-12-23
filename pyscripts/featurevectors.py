@@ -22,6 +22,9 @@ def run_image_geometry_checks(image, mask):
         raise ValueError(f"image and mask directions do not match: {image.GetDirection()} vs {mask.GetDirection()}")
 
 class ClinicalBaseline:
+    def give_code(self) -> str:
+        return "C"
+
     def __init__(self, workbook: pd.DataFrame, extractor):
         self.workbook = workbook
         self.extractor = extractor
@@ -47,6 +50,9 @@ class ClinicalBaseline:
             return self.features
 
 class StaticRadiomics:
+    def give_code(self) -> str:
+        return "S"
+
     def __init__(self, extractor):
         self.extractor = extractor
         self.features = None
@@ -67,10 +73,15 @@ class MultiphaseRadiomics: # if using S + M then use only M
     # reminder that this class works using a deep static radiomics as well. if that is passed instead, this is DM rather than M
     def __init__(self):
         self.features = defaultdict()
+        self._code = "M"
+
+    def give_code(self) -> str:
+        return self._code
 
     def extract_features(self, image, mask, index, statrad):
         run_image_geometry_checks(image, mask)
         self.features[index] = statrad.extract(image, mask)
+        self._code = "DM" if isinstance(statrad, DeepStaticRadiomics) else "M"
 
     def get_feature_vector(self):
         output = []
@@ -111,6 +122,9 @@ class MultiphaseRadiomics: # if using S + M then use only M
 
 
 class TimeSeriesRadiomics: # Note: the point of calling multi_pr is so that features can be extracted once per data, rather than for M, E, and T separately
+    def give_code(self) -> str:
+        return "T"
+
     def __init__(self, multi_pr: MultiphaseRadiomics):
         '''Input of catch22 would be 1 radiomic feature across all time phases e.g. [R@TP1, R@TP2, R@TP3, R@TP4, etc.]. Do it across all radiomic features. This should be similar to when doing E: create a table per patient, and iterate through the entire thing (but for E it creates m and b).
         Feature selection and filtering must be done within the training loop (since otherwise there would be 1000s of features in one patient's feature vector)
@@ -132,6 +146,9 @@ class TimeSeriesRadiomics: # Note: the point of calling multi_pr is so that feat
 
     
 class EngineeredTempRadiomics:
+    def give_code(self) -> str:
+        return "E"
+
     def __init__(self, multi_pr: MultiphaseRadiomics, time_res: list=None):
         self.multi_pr = multi_pr
         self.time_res = time_res
@@ -154,6 +171,9 @@ class EngineeredTempRadiomics:
 
 #P excluding PK unless enough temporal resolution
 class ConvDynamics:
+    def give_code(self) -> str:
+        return "P"
+
     def __init__(self):
         self.time_res = None
         self.features = defaultdict()
@@ -364,6 +384,9 @@ class ConvDynamics:
         return np.array([ktrans, ve, kep], dtype=np.float32), names
 
 class DeepStaticRadiomics:
+    def give_code(self) -> str:
+        return "DR"
+
     def __init__(self, encoder=pysera): # default to pysera for now
         self.encoder = encoder
         self.features = None
@@ -407,6 +430,9 @@ class DeepStaticRadiomics:
             return self.features
     
 class DeepTempRadiomics:
+    def give_code(self) -> str:
+        return "DT"
+
     def __init__(self):
         pass
 

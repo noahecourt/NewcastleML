@@ -1,1 +1,23 @@
-# type in the files to ignore for git staging
+# Medical imaging data
+*.nii
+*.nii.gz
+*.dcm
+MAMA_MIA/
+MAMA_MIA_ISPY2/
+breast1/
+Breast-MRI-NACT-Pilot-MAMA/
+NACT_*/
+
+# Generated features and results
+pyscripts/feature_cache/
+pyscripts/test_feature_cache/
+pyscripts/pysera_output/
+pyscripts/output/
+
+# Clinical data
+*.xlsx
+
+# Python
+__pycache__/
+*.pyc
+.ipynb_checkpoints/
