@@ -201,21 +201,26 @@ def process_one_patient(job_params, use_feature_cache, cache_dir_parent, save_ca
                     feature_dict[comb_item] = (file["values"], file["names"].tolist())
 
     missing_comb_items = [item for item in comb_list if item not in list(feature_dict.keys())]
+    m_cache_path = patient_cache_dir / "M.npz"
+    m_cached = use_feature_cache and m_cache_path.is_file()
+    needs_images = any(item not in ("E", "T") or not m_cached for item in missing_comb_items) # not all runs need to preprocess or load images
+
     feature_objects = []
     if missing_comb_items:
-        sitk.ProcessObject.SetGlobalDefaultNumberOfThreads(1) # setting sitk to use 1 CPU thread. good for parallel work, which I am attempting to do
-        extractor = featureextractor.RadiomicsFeatureExtractor(binWidth=0.075)
-        phase_paths = sorted(patient.glob(f"{patient_id}_*.nii.gz"), key=lambda path: phase_number(path, comp)) # ensures that they are sorted based on phase
-        mask = read_nifti(patient / 'mask.nii.gz')
+        if needs_images:
+            sitk.ProcessObject.SetGlobalDefaultNumberOfThreads(1) # setting sitk to use 1 CPU thread. good for parallel work, which I am attempting to do
+            extractor = featureextractor.RadiomicsFeatureExtractor(binWidth=0.075)
+            phase_paths = sorted(patient.glob(f"{patient_id}_*.nii.gz"), key=lambda path: phase_number(path, comp)) # ensures that they are sorted based on phase
+            mask = read_nifti(patient / 'mask.nii.gz')
 
-        if len(phase_paths) != num_phases:
-            return
-        if preprocess:
-            mean, std = calculate_sequence_statistics(phase_paths=phase_paths)
-            mask = spatial_preprocess(mask, is_mask=True)
+            if len(phase_paths) != num_phases:
+                return
+            if preprocess:
+                mean, std = calculate_sequence_statistics(phase_paths=phase_paths)
+                mask = spatial_preprocess(mask, is_mask=True)
 
-        #for phase_path in phase_paths:
-        #    images[str(phase_number(phase_path, comp))] = read_nifti(phase_path)
+            #for phase_path in phase_paths:
+            #    images[str(phase_number(phase_path, comp))] = read_nifti(phase_path)
 
         multirad = None
         for comb_item in missing_comb_items:
@@ -230,14 +235,17 @@ def process_one_patient(job_params, use_feature_cache, cache_dir_parent, save_ca
                     return
 
                 if multirad is None:
-                    statrad = StaticRadiomics(extractor)
                     multirad = MultiphaseRadiomics()
-
-                    for i, path in enumerate(phase_paths):
-                        image = data_preprocess(read_nifti(path), mean, std) if preprocess else read_nifti(path)
-                        multirad.extract_features(image, mask, i, statrad)
-                        del image # saving space!
-                    #shape: features = {0: { }, 1: { }, 2: { }, etc.}
+                    
+                    if m_cached:
+                        multirad.load_from_cache(m_cache_path)
+                    else:
+                        statrad = StaticRadiomics(extractor)
+                        for i, path in enumerate(phase_paths):
+                            image = data_preprocess(read_nifti(path), mean, std) if preprocess else read_nifti(path)
+                            multirad.extract_features(image, mask, i, statrad)
+                            del image # saving space!
+                        #shape: features = {0: { }, 1: { }, 2: { }, etc.}
 
                 if comb_item == "M":
                     feature_objects.append(multirad)
@@ -288,7 +296,8 @@ def process_one_patient(job_params, use_feature_cache, cache_dir_parent, save_ca
                 feature_objects.append(deepstat)
                 del static_image
 
-        del mask
+        if needs_images:
+            del mask
 
     patient_vector = []
     total_feature_names = []
@@ -530,7 +539,6 @@ def bootstrap_delta_auc_ci(y, base_scores, extended_scores, n_bootstrap=2000, ra
         extended_auc = roc_auc_score(y[indices], extended_scores[indices])
         deltas.append(extended_auc - base_auc)
     return tuple(np.percentile(deltas, [2.5, 97.5]))
-
 
 def holm_adjust(p_values):
     #Adjust a family of raw p-values and return them in their original order.

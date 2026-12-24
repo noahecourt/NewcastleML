@@ -75,6 +75,20 @@ class MultiphaseRadiomics: # if using S + M then use only M
         self.features = defaultdict()
         self._code = "M"
 
+    def load_from_cache(self, cache_path):
+        with np.load(cache_path) as file:
+            values = file["values"]
+            names = file["names"].tolist()
+
+        for name, value in zip(names, values):
+            phase, feature_name = name.split("_", 1)
+            phase = int(phase)
+            if phase not in self.features:
+                self.features[phase] = defaultdict()
+
+            self.features[phase][feature_name] = float(value)
+
+
     def give_code(self) -> str:
         return self._code
 
