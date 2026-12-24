@@ -22,7 +22,7 @@ def main():
     #datapath = project_root / "breast1" / "NACT_extracted"
     datapath = project_root / "MAMA_MIA_ISPY2" / "images"
     clinpath = project_root / "clinical_and_imaging_info.xlsx"
-    comb = "C_S_DM"
+    comb = "C_M"
     num_phases = 6
     static_phase = 0 # this is for the static phase 
     preprocess = True
